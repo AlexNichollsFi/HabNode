@@ -4,7 +4,7 @@ HabNode is an ESP32-based indoor environment logger. It reads temperature, humid
 
 ## Hardware
 
-- SparkFun ESP32 Thing Plus or another ESP32 board supported by PlatformIO
+- ESP32 board supported by PlatformIO
 - BME280 temperature/humidity/pressure sensor on I2C
 - microSD card module on SPI
 - FAT32-formatted microSD card
