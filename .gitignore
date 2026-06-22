@@ -1,0 +1,36 @@
+# PlatformIO build output and downloaded dependencies
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Local editor state. Keep the portable extension recommendation only.
+.vscode/*
+!.vscode/extensions.json
+
+# Generated compile/debug metadata
+compile_commands.json
+CMakeFiles/
+CMakeCache.txt
+
+# Local runtime data copied from the microSD card
+wifi.txt
+habnode.csv
+*.csv
+
+# Local/private configuration and secrets
+.env
+.env.*
+*.secret
+*.secrets
+secrets.*
+config.local.h
+
+# Local agent/tooling state
+.agents/
+.codex/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
