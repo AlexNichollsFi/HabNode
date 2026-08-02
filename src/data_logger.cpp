@@ -18,17 +18,41 @@ const unsigned int LONG_LOG_SAMPLE_INTERVAL_SECONDS = 1800;
 const unsigned int MAX_LOG_HOURS = 168;
 const unsigned int MAX_LOG_POINTS =
     (MAX_LOG_HOURS * 3600 / LONG_LOG_SAMPLE_INTERVAL_SECONDS) + 1;
+const unsigned int ONE_HOUR_LOG_POINTS =
+    (3600 / SHORT_LOG_SAMPLE_INTERVAL_SECONDS) + 2;
+const unsigned int DAY_LOG_POINTS =
+    (24 * 3600 / LONG_LOG_SAMPLE_INTERVAL_SECONDS) + 2;
+const unsigned int READING_LOG_SOURCE_RANGE_COUNT = 3;
+const unsigned int READING_LOG_SOURCE_HOURS[READING_LOG_SOURCE_RANGE_COUNT] = {
+    1,
+    24,
+    168
+};
 const unsigned int MAX_TIME_OF_DAY_WEEKS = 156;
 const unsigned int DAILY_TIME_OF_DAY_LIMIT_WEEKS = 52;
 const unsigned int LONG_TIME_OF_DAY_DAY_STEP = 3;
 const unsigned int MAX_TIME_OF_DAY_POINTS =
     (MAX_TIME_OF_DAY_WEEKS * 7 / LONG_TIME_OF_DAY_DAY_STEP) + 2;
+const size_t LOG_TAIL_SCAN_CHUNK_BYTES = 2048;
 
 struct ReadingLogPoint {
     bool hasValue;
     time_t unixTime;
     EnvironmentReading reading;
     unsigned long distanceFromTargetSeconds;
+};
+
+struct ReadingLogSampler {
+    unsigned int rangeHours;
+    unsigned int sampleIntervalSeconds;
+    unsigned int targetCount;
+    time_t currentUnixTime;
+    time_t rangeStartUnixTime;
+    time_t firstTargetUnixTime;
+    ReadingLogPoint* points;
+    bool hasLatestRangePoint;
+    time_t latestRangeUnixTime;
+    EnvironmentReading latestRangeReading;
 };
 
 struct TimeOfDayTemperaturePoint {
@@ -40,7 +64,11 @@ struct TimeOfDayTemperaturePoint {
 };
 
 ReadingLogPoint sampledLogPoints[MAX_LOG_POINTS];
+ReadingLogPoint sampledOneHourLogPoints[ONE_HOUR_LOG_POINTS];
+ReadingLogPoint sampledDayLogPoints[DAY_LOG_POINTS];
+ReadingLogPoint sampledWeekLogPoints[MAX_LOG_POINTS];
 TimeOfDayTemperaturePoint sampledTimeOfDayTemperaturePoints[MAX_TIME_OF_DAY_POINTS];
+char logTailScanBuffer[LOG_TAIL_SCAN_CHUNK_BYTES + 1];
 
 int daysFromCivil(int year, unsigned int month, unsigned int day)
 {
@@ -182,6 +210,12 @@ unsigned int getLogSampleIntervalSeconds(unsigned int rangeHours)
         : LONG_LOG_SAMPLE_INTERVAL_SECONDS;
 }
 
+bool isSupportedReadingLogRangeHours(unsigned int rangeHours)
+{
+    return rangeHours == 1 || rangeHours == 12 || rangeHours == 24 ||
+        rangeHours == 48 || rangeHours == 168;
+}
+
 void appendReadingLogPointJson(
     String& json,
     TimeService& timeService,
@@ -198,6 +232,330 @@ void appendReadingLogPointJson(
     json += ",\"pressure\":";
     json += String(reading.pressureHectopascals, 2);
     json += "}";
+}
+
+void resetReadingLogPoint(ReadingLogPoint& point, unsigned int sampleIntervalSeconds)
+{
+    point.hasValue = false;
+    point.unixTime = 0;
+    point.reading.temperatureCelsius = NAN;
+    point.reading.humidityPercent = NAN;
+    point.reading.pressureHectopascals = NAN;
+    point.reading.isValid = false;
+    point.distanceFromTargetSeconds = sampleIntervalSeconds;
+}
+
+void initializeReadingLogSampler(
+    ReadingLogSampler& sampler,
+    unsigned int rangeHours,
+    time_t currentUnixTime,
+    ReadingLogPoint* points,
+    unsigned int maxPointCount
+)
+{
+    sampler.rangeHours = rangeHours;
+    sampler.sampleIntervalSeconds = getLogSampleIntervalSeconds(rangeHours);
+    sampler.currentUnixTime = currentUnixTime;
+    sampler.rangeStartUnixTime =
+        currentUnixTime - static_cast<unsigned long>(rangeHours) * 3600;
+    sampler.firstTargetUnixTime =
+        ((sampler.rangeStartUnixTime + sampler.sampleIntervalSeconds - 1) /
+            sampler.sampleIntervalSeconds) * sampler.sampleIntervalSeconds;
+    sampler.targetCount =
+        static_cast<unsigned int>((currentUnixTime - sampler.firstTargetUnixTime) /
+            sampler.sampleIntervalSeconds) + 1;
+
+    if (sampler.targetCount > maxPointCount) {
+        sampler.targetCount = maxPointCount;
+    }
+
+    sampler.points = points;
+    sampler.hasLatestRangePoint = false;
+    sampler.latestRangeUnixTime = 0;
+    sampler.latestRangeReading.temperatureCelsius = NAN;
+    sampler.latestRangeReading.humidityPercent = NAN;
+    sampler.latestRangeReading.pressureHectopascals = NAN;
+    sampler.latestRangeReading.isValid = false;
+
+    for (unsigned int index = 0; index < sampler.targetCount; index++) {
+        resetReadingLogPoint(sampler.points[index], sampler.sampleIntervalSeconds);
+    }
+}
+
+time_t getReadingLogSamplerEarliestUnixTime(const ReadingLogSampler& sampler)
+{
+    return sampler.rangeStartUnixTime -
+        static_cast<time_t>(sampler.sampleIntervalSeconds / 2);
+}
+
+void offerReadingToLogSampler(
+    ReadingLogSampler& sampler,
+    time_t rowUnixTime,
+    const EnvironmentReading& rowReading
+)
+{
+    if (rowUnixTime < sampler.rangeStartUnixTime || rowUnixTime > sampler.currentUnixTime) {
+        return;
+    }
+
+    if (!sampler.hasLatestRangePoint || rowUnixTime > sampler.latestRangeUnixTime) {
+        sampler.hasLatestRangePoint = true;
+        sampler.latestRangeUnixTime = rowUnixTime;
+        sampler.latestRangeReading = rowReading;
+    }
+
+    int64_t relativeSeconds =
+        static_cast<int64_t>(rowUnixTime) - static_cast<int64_t>(sampler.firstTargetUnixTime);
+    const int64_t halfSampleIntervalSeconds =
+        static_cast<int64_t>(sampler.sampleIntervalSeconds) / 2;
+
+    if (relativeSeconds < -halfSampleIntervalSeconds) {
+        return;
+    }
+
+    int targetIndex = static_cast<int>(
+        (relativeSeconds + halfSampleIntervalSeconds) /
+        static_cast<int64_t>(sampler.sampleIntervalSeconds)
+    );
+
+    if (targetIndex < 0 || targetIndex >= static_cast<int>(sampler.targetCount)) {
+        return;
+    }
+
+    time_t targetUnixTime =
+        sampler.firstTargetUnixTime + targetIndex * sampler.sampleIntervalSeconds;
+    unsigned long distanceFromTargetSeconds =
+        absoluteTimeDistanceSeconds(rowUnixTime, targetUnixTime);
+
+    if (distanceFromTargetSeconds > sampler.sampleIntervalSeconds / 2) {
+        return;
+    }
+
+    ReadingLogPoint& point = sampler.points[targetIndex];
+
+    if (!point.hasValue ||
+        distanceFromTargetSeconds <= point.distanceFromTargetSeconds) {
+        point.hasValue = true;
+        point.unixTime = rowUnixTime;
+        point.reading = rowReading;
+        point.distanceFromTargetSeconds = distanceFromTargetSeconds;
+    }
+}
+
+void appendReadingLogSamplerJson(
+    String& json,
+    TimeService& timeService,
+    const ReadingLogSampler& sampler
+)
+{
+    json += "{";
+    json += "\"valid\":true";
+    json += ",\"rangeHours\":";
+    json += String(sampler.rangeHours);
+    json += ",\"nowUtc\":\"";
+    json += timeService.formatTimestampUtc(sampler.currentUnixTime);
+    json += "\"";
+    json += ",\"points\":[";
+
+    bool isFirstPoint = true;
+    time_t latestEmittedUnixTime = 0;
+
+    for (unsigned int index = 0; index < sampler.targetCount; index++) {
+        if (!sampler.points[index].hasValue) {
+            continue;
+        }
+
+        if (!isFirstPoint) {
+            json += ",";
+        }
+
+        appendReadingLogPointJson(
+            json,
+            timeService,
+            sampler.points[index].unixTime,
+            sampler.points[index].reading
+        );
+        latestEmittedUnixTime = sampler.points[index].unixTime;
+
+        isFirstPoint = false;
+    }
+
+    if (sampler.rangeHours == 1 && sampler.hasLatestRangePoint &&
+        sampler.latestRangeUnixTime > latestEmittedUnixTime) {
+        if (!isFirstPoint) {
+            json += ",";
+        }
+
+        appendReadingLogPointJson(
+            json,
+            timeService,
+            sampler.latestRangeUnixTime,
+            sampler.latestRangeReading
+        );
+    }
+
+    json += "]}";
+}
+
+bool readPreviousLogChunk(
+    File& file,
+    uint32_t& chunkEnd,
+    String& linePrefixFromNewerChunk,
+    String& chunkText,
+    int& parseStartIndex
+)
+{
+    if (chunkEnd == 0) {
+        return false;
+    }
+
+    uint32_t chunkStart = chunkEnd > LOG_TAIL_SCAN_CHUNK_BYTES
+        ? chunkEnd - LOG_TAIL_SCAN_CHUNK_BYTES
+        : 0;
+    size_t bytesToRead = static_cast<size_t>(chunkEnd - chunkStart);
+    bool startsAtLineBoundary = chunkStart == 0;
+
+    if (!startsAtLineBoundary && file.seek(chunkStart - 1)) {
+        startsAtLineBoundary = file.read() == '\n';
+    }
+
+    if (!file.seek(chunkStart)) {
+        chunkEnd = chunkStart;
+        return false;
+    }
+
+    size_t bytesRead = file.read(
+        reinterpret_cast<uint8_t*>(logTailScanBuffer),
+        bytesToRead
+    );
+    logTailScanBuffer[bytesRead] = '\0';
+
+    chunkText = String(logTailScanBuffer);
+    chunkText += linePrefixFromNewerChunk;
+    chunkEnd = chunkStart;
+
+    if (startsAtLineBoundary) {
+        linePrefixFromNewerChunk = "";
+        parseStartIndex = 0;
+        return true;
+    }
+
+    int firstNewlineIndex = chunkText.indexOf('\n');
+
+    if (firstNewlineIndex < 0) {
+        linePrefixFromNewerChunk = chunkText;
+        chunkText = "";
+        parseStartIndex = 0;
+        return true;
+    }
+
+    linePrefixFromNewerChunk = chunkText.substring(0, firstNewlineIndex);
+    parseStartIndex = firstNewlineIndex + 1;
+    return true;
+}
+
+bool findLatestLogUnixTime(File& file, time_t& latestLogUnixTime)
+{
+    uint32_t chunkEnd = static_cast<uint32_t>(file.size());
+    String linePrefixFromNewerChunk = "";
+
+    latestLogUnixTime = 0;
+
+    while (chunkEnd > 0) {
+        String chunkText = "";
+        int parseStartIndex = 0;
+
+        if (!readPreviousLogChunk(
+                file,
+                chunkEnd,
+                linePrefixFromNewerChunk,
+                chunkText,
+                parseStartIndex
+            )) {
+            continue;
+        }
+
+        int searchEndIndex = chunkText.length();
+
+        while (searchEndIndex > parseStartIndex) {
+            int newlineIndex = chunkText.lastIndexOf('\n', searchEndIndex - 1);
+
+            if (newlineIndex < parseStartIndex) {
+                newlineIndex = parseStartIndex - 1;
+            }
+
+            String line = chunkText.substring(newlineIndex + 1, searchEndIndex);
+            line.trim();
+
+            time_t rowUnixTime;
+            EnvironmentReading rowReading;
+
+            if (parseReadingLogLine(line, rowUnixTime, rowReading)) {
+                latestLogUnixTime = rowUnixTime;
+                return true;
+            }
+
+            searchEndIndex = newlineIndex;
+        }
+    }
+
+    return false;
+}
+
+void scanReadingLogTailIntoSamplers(
+    File& file,
+    ReadingLogSampler* samplers,
+    unsigned int samplerCount,
+    time_t earliestAcceptedUnixTime
+)
+{
+    uint32_t chunkEnd = static_cast<uint32_t>(file.size());
+    String linePrefixFromNewerChunk = "";
+    bool shouldStop = false;
+
+    while (chunkEnd > 0 && !shouldStop) {
+        String chunkText = "";
+        int parseStartIndex = 0;
+
+        if (!readPreviousLogChunk(
+                file,
+                chunkEnd,
+                linePrefixFromNewerChunk,
+                chunkText,
+                parseStartIndex
+            )) {
+            continue;
+        }
+
+        int searchEndIndex = chunkText.length();
+
+        while (searchEndIndex > parseStartIndex) {
+            int newlineIndex = chunkText.lastIndexOf('\n', searchEndIndex - 1);
+
+            if (newlineIndex < parseStartIndex) {
+                newlineIndex = parseStartIndex - 1;
+            }
+
+            String line = chunkText.substring(newlineIndex + 1, searchEndIndex);
+            line.trim();
+
+            time_t rowUnixTime;
+            EnvironmentReading rowReading;
+
+            if (parseReadingLogLine(line, rowUnixTime, rowReading)) {
+                if (rowUnixTime < earliestAcceptedUnixTime) {
+                    shouldStop = true;
+                    break;
+                }
+
+                for (unsigned int index = 0; index < samplerCount; index++) {
+                    offerReadingToLogSampler(samplers[index], rowUnixTime, rowReading);
+                }
+            }
+
+            searchEndIndex = newlineIndex;
+        }
+    }
 }
 
 int findNearestTimeOfDayTargetIndex(
@@ -380,8 +738,7 @@ String DataLogger::buildReadingLogJson(unsigned int rangeHours)
         return "{\"valid\":false,\"status\":\"microSD not ready\"}";
     }
 
-    if (rangeHours != 1 && rangeHours != 12 && rangeHours != 24 &&
-        rangeHours != 48 && rangeHours != 168) {
+    if (!isSupportedReadingLogRangeHours(rangeHours)) {
         rangeHours = 24;
     }
 
@@ -396,169 +753,114 @@ String DataLogger::buildReadingLogJson(unsigned int rangeHours)
     if (currentUnixTime == 0) {
         time_t latestLogUnixTime = 0;
 
-        while (file.available()) {
-            String line = file.readStringUntil('\n');
-            line.trim();
-
-            time_t rowUnixTime;
-            EnvironmentReading rowReading;
-
-            if (parseReadingLogLine(line, rowUnixTime, rowReading) &&
-                rowUnixTime > latestLogUnixTime) {
-                latestLogUnixTime = rowUnixTime;
-            }
-        }
-
-        if (latestLogUnixTime == 0) {
+        if (!findLatestLogUnixTime(file, latestLogUnixTime)) {
             file.close();
             return "{\"valid\":false,\"status\":\"time not synced\"}";
         }
 
         currentUnixTime = latestLogUnixTime;
-        file.seek(0);
     }
 
-    const unsigned int sampleIntervalSeconds = getLogSampleIntervalSeconds(rangeHours);
-    unsigned long rangeSeconds = static_cast<unsigned long>(rangeHours) * 3600;
-    time_t rangeStartUnixTime = currentUnixTime - rangeSeconds;
-    time_t firstTargetUnixTime =
-        ((rangeStartUnixTime + sampleIntervalSeconds - 1) /
-            sampleIntervalSeconds) * sampleIntervalSeconds;
-    unsigned int targetCount =
-        static_cast<unsigned int>((currentUnixTime - firstTargetUnixTime) /
-            sampleIntervalSeconds) + 1;
-
-    if (targetCount > MAX_LOG_POINTS) {
-        targetCount = MAX_LOG_POINTS;
-    }
-
-    ReadingLogPoint* points = sampledLogPoints;
-    bool hasLatestRangePoint = false;
-    time_t latestRangeUnixTime = 0;
-    EnvironmentReading latestRangeReading = {
-        NAN,
-        NAN,
-        NAN,
-        false
-    };
-
-    for (unsigned int index = 0; index < targetCount; index++) {
-        points[index].hasValue = false;
-        points[index].unixTime = 0;
-        points[index].reading.temperatureCelsius = NAN;
-        points[index].reading.humidityPercent = NAN;
-        points[index].reading.pressureHectopascals = NAN;
-        points[index].reading.isValid = false;
-        points[index].distanceFromTargetSeconds = sampleIntervalSeconds;
-    }
-
-    while (file.available()) {
-        String line = file.readStringUntil('\n');
-        line.trim();
-
-        time_t rowUnixTime;
-        EnvironmentReading rowReading;
-
-        if (!parseReadingLogLine(line, rowUnixTime, rowReading)) {
-            continue;
-        }
-
-        if (rowUnixTime < rangeStartUnixTime || rowUnixTime > currentUnixTime) {
-            continue;
-        }
-
-        if (!hasLatestRangePoint || rowUnixTime > latestRangeUnixTime) {
-            hasLatestRangePoint = true;
-            latestRangeUnixTime = rowUnixTime;
-            latestRangeReading = rowReading;
-        }
-
-        int64_t relativeSeconds =
-            static_cast<int64_t>(rowUnixTime) - static_cast<int64_t>(firstTargetUnixTime);
-        const int64_t halfSampleIntervalSeconds =
-            static_cast<int64_t>(sampleIntervalSeconds) / 2;
-
-        if (relativeSeconds < -halfSampleIntervalSeconds) {
-            continue;
-        }
-
-        int targetIndex = static_cast<int>(
-            (relativeSeconds + halfSampleIntervalSeconds) /
-            static_cast<int64_t>(sampleIntervalSeconds)
-        );
-
-        if (targetIndex < 0 || targetIndex >= static_cast<int>(targetCount)) {
-            continue;
-        }
-
-        time_t targetUnixTime =
-            firstTargetUnixTime + targetIndex * sampleIntervalSeconds;
-        unsigned long distanceFromTargetSeconds =
-            absoluteTimeDistanceSeconds(rowUnixTime, targetUnixTime);
-
-        if (distanceFromTargetSeconds > sampleIntervalSeconds / 2) {
-            continue;
-        }
-
-        if (!points[targetIndex].hasValue ||
-            distanceFromTargetSeconds < points[targetIndex].distanceFromTargetSeconds) {
-            points[targetIndex].hasValue = true;
-            points[targetIndex].unixTime = rowUnixTime;
-            points[targetIndex].reading = rowReading;
-            points[targetIndex].distanceFromTargetSeconds = distanceFromTargetSeconds;
-        }
-    }
+    ReadingLogSampler sampler;
+    initializeReadingLogSampler(
+        sampler,
+        rangeHours,
+        currentUnixTime,
+        sampledLogPoints,
+        MAX_LOG_POINTS
+    );
+    scanReadingLogTailIntoSamplers(
+        file,
+        &sampler,
+        1,
+        getReadingLogSamplerEarliestUnixTime(sampler)
+    );
 
     file.close();
 
-    String json = "{";
-    json += "\"valid\":true";
-    json += ",\"rangeHours\":";
-    json += String(rangeHours);
-    json += ",\"nowUtc\":\"";
-    json += timeService.formatTimestampUtc(currentUnixTime);
-    json += "\"";
-    json += ",\"points\":[";
+    String json = "";
+    appendReadingLogSamplerJson(json, timeService, sampler);
+    return json;
+}
 
-    bool isFirstPoint = true;
-    time_t latestEmittedUnixTime = 0;
+String DataLogger::buildReadingLogRangesJson()
+{
+    if (!isReady) {
+        return "{\"valid\":false,\"status\":\"microSD not ready\"}";
+    }
 
-    for (unsigned int index = 0; index < targetCount; index++) {
-        if (!points[index].hasValue) {
-            continue;
+    File file = SD.open(LOG_FILE_PATH, FILE_READ);
+
+    if (!file) {
+        return "{\"valid\":false,\"status\":\"log file not available\"}";
+    }
+
+    time_t currentUnixTime = timeService.getCurrentUnixTime();
+
+    if (currentUnixTime == 0) {
+        time_t latestLogUnixTime = 0;
+
+        if (!findLatestLogUnixTime(file, latestLogUnixTime)) {
+            file.close();
+            return "{\"valid\":false,\"status\":\"time not synced\"}";
         }
 
-        if (!isFirstPoint) {
+        currentUnixTime = latestLogUnixTime;
+    }
+
+    ReadingLogSampler samplers[READING_LOG_SOURCE_RANGE_COUNT];
+    ReadingLogPoint* pointSets[READING_LOG_SOURCE_RANGE_COUNT] = {
+        sampledOneHourLogPoints,
+        sampledDayLogPoints,
+        sampledWeekLogPoints
+    };
+    unsigned int pointSetLimits[READING_LOG_SOURCE_RANGE_COUNT] = {
+        ONE_HOUR_LOG_POINTS,
+        DAY_LOG_POINTS,
+        MAX_LOG_POINTS
+    };
+    time_t earliestAcceptedUnixTime = currentUnixTime;
+
+    for (unsigned int index = 0; index < READING_LOG_SOURCE_RANGE_COUNT; index++) {
+        initializeReadingLogSampler(
+            samplers[index],
+            READING_LOG_SOURCE_HOURS[index],
+            currentUnixTime,
+            pointSets[index],
+            pointSetLimits[index]
+        );
+
+        time_t samplerEarliestUnixTime =
+            getReadingLogSamplerEarliestUnixTime(samplers[index]);
+
+        if (index == 0 || samplerEarliestUnixTime < earliestAcceptedUnixTime) {
+            earliestAcceptedUnixTime = samplerEarliestUnixTime;
+        }
+    }
+
+    scanReadingLogTailIntoSamplers(
+        file,
+        samplers,
+        READING_LOG_SOURCE_RANGE_COUNT,
+        earliestAcceptedUnixTime
+    );
+
+    file.close();
+
+    String json = "{\"valid\":true,\"ranges\":{";
+
+    for (unsigned int index = 0; index < READING_LOG_SOURCE_RANGE_COUNT; index++) {
+        if (index > 0) {
             json += ",";
         }
 
-        appendReadingLogPointJson(
-            json,
-            timeService,
-            points[index].unixTime,
-            points[index].reading
-        );
-        latestEmittedUnixTime = points[index].unixTime;
-
-        isFirstPoint = false;
+        json += "\"";
+        json += String(READING_LOG_SOURCE_HOURS[index]);
+        json += "\":";
+        appendReadingLogSamplerJson(json, timeService, samplers[index]);
     }
 
-    if (rangeHours == 1 && hasLatestRangePoint &&
-        latestRangeUnixTime > latestEmittedUnixTime) {
-        if (!isFirstPoint) {
-            json += ",";
-        }
-
-        appendReadingLogPointJson(
-            json,
-            timeService,
-            latestRangeUnixTime,
-            latestRangeReading
-        );
-    }
-
-    json += "]}";
-
+    json += "}}";
     return json;
 }
 

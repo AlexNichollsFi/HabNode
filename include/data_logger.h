@@ -16,6 +16,7 @@ public:
     EnvironmentReading getLatestLoggedReading();
     String getLatestLoggedDisplayTimestamp();
     String buildReadingLogJson(unsigned int rangeHours);
+    String buildReadingLogRangesJson();
     String buildTimeOfDayTemperatureJson(const String& timeOfDay, unsigned int weekCount);
 
 private:

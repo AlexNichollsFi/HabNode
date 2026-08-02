@@ -26,6 +26,6 @@ const int SD_CARD_CS_PIN = 5;
 const int SD_CARD_SCK_PIN = 18;
 const int SD_CARD_MISO_PIN = 19;
 const int SD_CARD_MOSI_PIN = 23;
-const uint32_t SD_CARD_SPI_FREQUENCY = 400000;
+const uint32_t SD_CARD_SPI_FREQUENCY = 40000000;
 
 const unsigned long LOG_INTERVAL_MILLISECONDS = 60000;
