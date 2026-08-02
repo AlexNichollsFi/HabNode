@@ -281,6 +281,10 @@ void WebServerManager::configureRoutes()
         handleReadingLogApi();
     });
 
+    server.on("/api/reading-log-ranges", [this]() {
+        handleReadingLogRangesApi();
+    });
+
     server.on("/api/time-of-day-temperature", [this]() {
         handleTimeOfDayTemperatureApi();
     });
@@ -589,6 +593,31 @@ void WebServerManager::handleHomePage()
                         padding: 0.4rem 0.45rem;
                     }
 
+                    .time-of-day-input.invalid {
+                        border-color: #f87171;
+                        box-shadow: 0 0 0 1px #f87171;
+                    }
+
+                    .time-of-day-load-button {
+                        align-self: end;
+                        grid-column: 1 / -1;
+                        justify-self: stretch;
+                        box-sizing: border-box;
+                        width: 100%;
+                        background: #eee;
+                        color: #111;
+                        border: 1px solid #eee;
+                        border-radius: 6px;
+                        padding: 0.45rem 0.75rem;
+                        cursor: pointer;
+                        font-weight: bold;
+                    }
+
+                    .time-of-day-load-button:disabled {
+                        cursor: wait;
+                        opacity: 0.65;
+                    }
+
                     @media (max-width: 480px) {
                         body {
                             margin: 1rem;
@@ -598,6 +627,7 @@ void WebServerManager::handleHomePage()
                             align-items: flex-start;
                             flex-direction: column;
                         }
+
                     }
 
                     @media (min-width: 800px) {
@@ -640,6 +670,11 @@ void WebServerManager::handleHomePage()
                         .graph-canvas {
                             height: 320px;
                         }
+
+                        .time-of-day-load-button {
+                            grid-column: 2;
+                            justify-self: stretch;
+                        }
                     }
                 </style>
     )rawliteral");
@@ -656,7 +691,9 @@ void WebServerManager::handleHomePage()
 	                        pressure: { hours: defaultLogHours }
 	                    };
 	                    let latestTimeOfDayTemperature = null;
-                    const logGraphs = [
+	                    let logRangesPromise = null;
+	                    let timeOfDayTemperatureIsLoading = false;
+	                    const logGraphs = [
                         {
                             key: 'temperature',
                             canvasId: 'temperature-log-chart',
@@ -1474,9 +1511,16 @@ void WebServerManager::handleHomePage()
     )rawliteral");
 
     server.sendContent(R"rawliteral(
-                    function fetchReadingLogJson(sourceHours) {
-                        const requestUrl =
-                            '/api/reading-log?hours=' + encodeURIComponent(sourceHours);
+                    function storeLogRangeData(sourceHours, data, nowMilliseconds) {
+                        logRangeCache[String(sourceHours)] = {
+                            data: data,
+                            fetchedAt: nowMilliseconds,
+                            nextRefreshAt: getNextLogRefreshAt(sourceHours, nowMilliseconds),
+                            promise: null
+                        };
+                    }
+
+                    function fetchLogJsonUrl(requestUrl, statusPrefix) {
 
                         function readResponse(response) {
                             return response.text().then(function(responseText) {
@@ -1487,22 +1531,103 @@ void WebServerManager::handleHomePage()
                         try {
                             return fetch(requestUrl, { cache: 'no-store' })
                                 .catch(function(error) {
-                                    setReadingLogStatus(sourceHours + 'h retrying plain fetch', true);
+                                    setReadingLogStatus(statusPrefix + ' retrying plain fetch', true);
 
                                     return fetch(requestUrl);
                                 })
                                 .then(readResponse);
                         } catch (error) {
-                            setReadingLogStatus(sourceHours + 'h retrying plain fetch', true);
+                            setReadingLogStatus(statusPrefix + ' retrying plain fetch', true);
 
                             return fetch(requestUrl).then(readResponse);
                         }
+                    }
+
+                    function fetchReadingLogJson(sourceHours) {
+                        return fetchLogJsonUrl(
+                            '/api/reading-log?hours=' + encodeURIComponent(sourceHours),
+                            sourceHours + 'h'
+                        );
+                    }
+
+                    function fetchReadingLogRangesJson() {
+                        return fetchLogJsonUrl('/api/reading-log-ranges', 'all ranges');
+                    }
+
+                    function applyLogRangesData(data) {
+                        if (!data || !data.valid) {
+                            throw new Error(data && data.status ? data.status : 'Bad log ranges response');
+                        }
+
+                        const ranges = data.ranges || {};
+                        const nowMilliseconds = Date.now();
+                        let loadedPointCount = 0;
+                        let loadedRangeCount = 0;
+
+                        [1, 24, 168].forEach(function(sourceHours) {
+                            const rangeData = ranges[String(sourceHours)];
+
+                            if (!rangeData) {
+                                return;
+                            }
+
+                            storeLogRangeData(sourceHours, rangeData, nowMilliseconds);
+                            loadedRangeCount++;
+                            loadedPointCount += rangeData.points ? rangeData.points.length : 0;
+                        });
+
+                        if (loadedRangeCount === 0) {
+                            throw new Error('No log ranges in response');
+                        }
+
+                        setReadingLogStatus('all ranges loaded ' + loadedPointCount + ' points', false);
+                        return data;
+                    }
+
+                    function fetchAllLogRanges() {
+                        if (logRangesPromise) {
+                            setReadingLogStatus('all ranges request already in progress', false);
+                            return logRangesPromise;
+                        }
+
+                        setReadingLogStatus('all ranges request started', false);
+
+                        logRangesPromise = fetchReadingLogRangesJson()
+                            .then(function(data) {
+                                applyLogRangesData(data);
+                                logRangesPromise = null;
+                                return data;
+                            })
+                            .catch(function(error) {
+                                logRangesPromise = null;
+                                setReadingLogStatus(
+                                    'all ranges failed: ' + describeError(error),
+                                    true
+                                );
+                                throw error;
+                            });
+
+                        return logRangesPromise;
                     }
 
                     function fetchLogRange(sourceHours) {
                         sourceHours = getLogSourceHours(sourceHours);
 
                         let cacheEntry = getLogCacheEntry(sourceHours);
+
+                        if (logRangesPromise) {
+                            setReadingLogStatus(sourceHours + 'h waiting for all ranges', false);
+
+                            return logRangesPromise.then(function() {
+                                const updatedCacheEntry = getLogCacheEntry(sourceHours);
+
+                                if (updatedCacheEntry && updatedCacheEntry.data) {
+                                    return updatedCacheEntry.data;
+                                }
+
+                                throw new Error(sourceHours + 'h range missing from all-ranges response');
+                            });
+                        }
 
                         if (cacheEntry && cacheEntry.promise) {
                             setReadingLogStatus(sourceHours + 'h request already in progress', false);
@@ -1515,19 +1640,11 @@ void WebServerManager::handleHomePage()
 
                         setReadingLogStatus(sourceHours + 'h request started', false);
 
-                        const fetchPromise = fetchReadingLogJson(sourceHours)
-                            .then(function(data) {
-                                const nowMilliseconds = Date.now();
+	                        const fetchPromise = fetchReadingLogJson(sourceHours)
+	                            .then(function(data) {
+	                                const nowMilliseconds = Date.now();
 
-                                logRangeCache[String(sourceHours)] = {
-                                    data: data,
-                                    fetchedAt: nowMilliseconds,
-                                    nextRefreshAt: getNextLogRefreshAt(
-                                        sourceHours,
-                                        nowMilliseconds
-                                    ),
-                                    promise: null
-                                };
+	                                storeLogRangeData(sourceHours, data, nowMilliseconds);
 
                                 setReadingLogStatus(
                                     sourceHours + 'h loaded ' +
@@ -1602,26 +1719,46 @@ void WebServerManager::handleHomePage()
 
                     function refreshDueLogCaches() {
                         const nowMilliseconds = Date.now();
+                        const dueSourceHours = [];
 
                         Object.keys(logRangeCache).forEach(function(sourceHoursKey) {
                             const sourceHours = Number(sourceHoursKey);
                             const cacheEntry = logRangeCache[sourceHoursKey];
 
-                            if (!cacheEntry ||
-                                cacheEntry.promise ||
-                                !cacheEntry.data ||
-                                Number(cacheEntry.nextRefreshAt) > nowMilliseconds) {
-                                return;
-                            }
+	                            if (!cacheEntry ||
+	                                cacheEntry.promise ||
+	                                !cacheEntry.data ||
+	                                Number(cacheEntry.nextRefreshAt) > nowMilliseconds) {
+	                                return;
+	                            }
 
-                            fetchLogRange(sourceHours)
-                                .then(function() {
-                                    drawLogGraphsForSource(sourceHours);
-                                })
-                                .catch(function(error) {
-                                    console.log('Reading log cache refresh failed', error);
-                                });
-                        });
+	                            dueSourceHours.push(sourceHours);
+	                        });
+
+	                        if (dueSourceHours.length === 0) {
+	                            return;
+	                        }
+
+	                        if (dueSourceHours.length > 1 || dueSourceHours.indexOf(168) >= 0) {
+	                            fetchAllLogRanges()
+	                                .then(function() {
+	                                    logGraphs.forEach(function(graphConfig) {
+	                                        drawLogGraphFromCache(graphConfig.key);
+	                                    });
+	                                })
+	                                .catch(function(error) {
+	                                    console.log('Reading log cache refresh failed', error);
+	                                });
+	                            return;
+	                        }
+
+	                        fetchLogRange(dueSourceHours[0])
+	                            .then(function() {
+	                                drawLogGraphsForSource(dueSourceHours[0]);
+	                            })
+	                            .catch(function(error) {
+	                                console.log('Reading log cache refresh failed', error);
+	                            });
                     }
 
 	                    function loadInitialReadingLogs() {
@@ -1632,100 +1769,165 @@ void WebServerManager::handleHomePage()
 	                            drawLogGraphFromCache(graphConfig.key);
 	                        });
 
-	                        fetchLogRange(24)
+	                        fetchAllLogRanges()
 	                            .then(function() {
-	                                drawLogGraphsForSource(24);
+	                                logGraphs.forEach(function(graphConfig) {
+	                                    drawLogGraphFromCache(graphConfig.key);
+	                                });
 	                            })
 	                            .catch(function(error) {
-	                                console.log('Initial 24h reading log load failed', error);
+	                                console.log('Initial reading log load failed', error);
 
 	                                logGraphs.forEach(function(graphConfig) {
-	                                    if (getLogSourceHours(logGraphState[graphConfig.key].hours) === 24) {
-	                                        drawLogGraph(
-	                                            {
-	                                                valid: false,
-	                                                status: 'Reading log unavailable: ' + describeError(error),
-	                                                rangeHours: logGraphState[graphConfig.key].hours
-	                                            },
-	                                            graphConfig
-	                                        );
-	                                    }
+	                                    drawLogGraph(
+	                                        {
+	                                            valid: false,
+	                                            status: 'Reading log unavailable: ' + describeError(error),
+	                                            rangeHours: logGraphState[graphConfig.key].hours
+	                                        },
+	                                        graphConfig
+	                                    );
 	                                });
 	                            });
-
-	                        fetchLogRange(1).catch(function(error) {
-	                            console.log('Initial 1h reading log preload failed', error);
-	                        });
 	                    }
 
     )rawliteral");
 
     server.sendContent(R"rawliteral(
-                    function getTimeOfDayWeeks() {
-                        const weeksInput = document.getElementById('time-of-day-weeks');
-                        let weeks = weeksInput ? Number(weeksInput.value) : 4;
-
-                        if (!Number.isFinite(weeks) || weeks < 1) {
-                            weeks = 1;
-                        }
-
-                        if (weeks > 156) {
-                            weeks = 156;
-                        }
-
-                        weeks = Math.floor(weeks);
-
-                        if (weeksInput) {
-                            weeksInput.value = String(weeks);
-                        }
-
-                        return weeks;
-                    }
-
-                    function getTimeOfDayInputValue() {
-                        const timeInput = document.getElementById('time-of-day-input');
-
-                        if (!timeInput || !timeInput.value) {
-                            return '12:00';
-                        }
-
-                        let value = timeInput.value.trim();
-
-                        if (/^\d{4}$/.test(value)) {
-                            value = value.substring(0, 2) + ':' + value.substring(2, 4);
-                        }
-
-                        if (!/^\d{2}:\d{2}$/.test(value)) {
-                            return value;
-                        }
-
-                        const hour = Number(value.substring(0, 2));
-                        const minute = Number(value.substring(3, 5));
-
-                        if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
-                            return value;
-                        }
-
-                        timeInput.value = value;
-                        return value;
-                    }
-
-	                    async function loadTimeOfDayTemperature(showLoading) {
-	                        const timeOfDay = getTimeOfDayInputValue();
-	                        const weekCount = getTimeOfDayWeeks();
-
-	                        if (showLoading !== false) {
-	                            drawTimeOfDayTemperature({
-	                                valid: false,
-	                                loading: true,
-	                                status: 'Loading time-of-day temperature'
-	                            });
+	                    function setTimeOfDayInputInvalid(input, isInvalid) {
+	                        if (!input) {
+	                            return;
 	                        }
 
-	                        try {
-                            const response = await fetch(
-                                '/api/time-of-day-temperature?time=' +
-                                    encodeURIComponent(timeOfDay) +
+	                        input.classList.toggle('invalid', !!isInvalid);
+	                        input.setAttribute('aria-invalid', isInvalid ? 'true' : 'false');
+	                    }
+
+	                    function getTimeOfDayWeeks() {
+	                        const weeksInput = document.getElementById('time-of-day-weeks');
+
+	                        if (!weeksInput) {
+	                            return null;
+	                        }
+
+	                        const rawValue = weeksInput.value.trim();
+	                        const weeks = Number(rawValue);
+	                        const isValid = /^\d+$/.test(rawValue) &&
+	                            Number.isFinite(weeks) &&
+	                            weeks >= 1 &&
+	                            weeks <= 156;
+
+	                        setTimeOfDayInputInvalid(weeksInput, !isValid);
+
+	                        if (!isValid) {
+	                            return null;
+	                        }
+
+	                        weeksInput.value = String(weeks);
+	                        return weeks;
+	                    }
+
+	                    function getTimeOfDayInputValue() {
+	                        const timeInput = document.getElementById('time-of-day-input');
+
+	                        if (!timeInput) {
+	                            return null;
+	                        }
+
+	                        let value = timeInput.value.trim();
+
+	                        if (/^\d{4}$/.test(value)) {
+	                            value = value.substring(0, 2) + ':' + value.substring(2, 4);
+	                        }
+
+	                        const matchesTimeFormat = /^\d{2}:\d{2}$/.test(value);
+	                        const hour = matchesTimeFormat ? Number(value.substring(0, 2)) : NaN;
+	                        const minute = matchesTimeFormat ? Number(value.substring(3, 5)) : NaN;
+	                        const isValid = matchesTimeFormat &&
+	                            hour >= 0 &&
+	                            hour <= 23 &&
+	                            minute >= 0 &&
+	                            minute <= 59;
+
+	                        setTimeOfDayInputInvalid(timeInput, !isValid);
+
+	                        if (!isValid) {
+	                            return null;
+	                        }
+
+	                        timeInput.value = value;
+	                        return value;
+	                    }
+
+		                    function resetTimeOfDayTemperature() {
+		                        const canvas = document.getElementById('time-of-day-temperature-chart');
+		                        const messageElement =
+		                            document.getElementById('time-of-day-temperature-message');
+		                        const averageElement =
+		                            document.getElementById('time-of-day-temperature-average');
+
+		                        latestTimeOfDayTemperature = null;
+
+		                        if (canvas) {
+		                            canvas.style.display = 'none';
+		                            canvas.tooltipPoints = [];
+		                        }
+
+		                        if (messageElement) {
+		                            setGraphMessageLoading(messageElement, false);
+		                            messageElement.textContent = '';
+		                            messageElement.style.display = 'none';
+		                        }
+
+		                        if (averageElement) {
+		                            averageElement.textContent = '';
+		                            averageElement.style.display = 'none';
+		                        }
+
+		                        hideChartTooltip();
+		                    }
+
+		                    async function loadTimeOfDayTemperature() {
+		                        if (timeOfDayTemperatureIsLoading) {
+		                            return;
+		                        }
+
+		                        const timeOfDay = getTimeOfDayInputValue();
+		                        const weekCount = getTimeOfDayWeeks();
+		                        const loadButton = document.getElementById('time-of-day-load-button');
+
+		                        if (timeOfDay === null || weekCount === null) {
+		                            return;
+		                        }
+
+		                        timeOfDayTemperatureIsLoading = true;
+
+		                        if (loadButton) {
+		                            loadButton.disabled = true;
+		                        }
+
+		                        const canvas = document.getElementById('time-of-day-temperature-chart');
+		                        const messageElement =
+		                            document.getElementById('time-of-day-temperature-message');
+
+		                        if (canvas) {
+		                            canvas.style.display = 'block';
+		                        }
+
+		                        if (messageElement) {
+		                            messageElement.style.display = 'block';
+		                        }
+
+		                        drawTimeOfDayTemperature({
+		                            valid: false,
+		                            loading: true,
+		                            status: 'Loading time-of-day temperature'
+		                        });
+
+		                        try {
+	                            const response = await fetch(
+	                                '/api/time-of-day-temperature?time=' +
+	                                    encodeURIComponent(timeOfDay) +
                                     '&weeks=' +
                                     encodeURIComponent(weekCount)
                             );
@@ -1747,12 +1949,18 @@ void WebServerManager::handleHomePage()
                             drawTimeOfDayTemperature(data);
                         } catch (error) {
                             console.log('Time-of-day temperature update failed', error);
-                            drawTimeOfDayTemperature({
-                                valid: false,
-                                status: 'Time-of-day temperature unavailable: ' + error.message
-                            });
-                        }
-                    }
+		                            drawTimeOfDayTemperature({
+		                                valid: false,
+		                                status: 'Time-of-day temperature unavailable: ' + error.message
+		                            });
+		                        } finally {
+		                            timeOfDayTemperatureIsLoading = false;
+
+		                            if (loadButton) {
+		                                loadButton.disabled = false;
+		                            }
+		                        }
+		                    }
 
                     window.addEventListener('load', function() {
                         document.querySelectorAll('[data-log-hours]').forEach(function(button) {
@@ -1777,37 +1985,54 @@ void WebServerManager::handleHomePage()
                             });
                         });
 
-                        const timeInput = document.getElementById('time-of-day-input');
-                        const weeksInput = document.getElementById('time-of-day-weeks');
+	                        const timeInput = document.getElementById('time-of-day-input');
+	                        const weeksInput = document.getElementById('time-of-day-weeks');
+	                        const loadTimeOfDayButton =
+	                            document.getElementById('time-of-day-load-button');
 
-	                        if (timeInput) {
-	                            timeInput.addEventListener('change', function() {
-	                                loadTimeOfDayTemperature(true);
-	                            });
-	                        }
+			                        if (timeInput) {
+			                            timeInput.addEventListener('input', function() {
+			                                setTimeOfDayInputInvalid(timeInput, false);
+			                                resetTimeOfDayTemperature();
+			                            });
 
-	                        if (weeksInput) {
-	                            weeksInput.addEventListener('change', function() {
-	                                loadTimeOfDayTemperature(true);
-	                            });
-	                        }
+			                            timeInput.addEventListener('change', function() {
+			                                setTimeOfDayInputInvalid(timeInput, false);
+			                                resetTimeOfDayTemperature();
+			                            });
+			                        }
 
-	                        loadTimeOfDayTemperature(true);
+			                        if (weeksInput) {
+			                            weeksInput.addEventListener('input', function() {
+			                                setTimeOfDayInputInvalid(weeksInput, false);
+			                                resetTimeOfDayTemperature();
+			                            });
 
-	                        try {
-	                            loadInitialReadingLogs();
+			                            weeksInput.addEventListener('change', function() {
+			                                setTimeOfDayInputInvalid(weeksInput, false);
+			                                resetTimeOfDayTemperature();
+			                            });
+			                        }
+
+		                        if (loadTimeOfDayButton) {
+		                            loadTimeOfDayButton.addEventListener('click', function() {
+		                                loadTimeOfDayTemperature();
+		                            });
+		                        }
+
+		                        resetTimeOfDayTemperature();
+
+		                        try {
+		                            loadInitialReadingLogs();
 	                        } catch (error) {
 	                            setReadingLogStatus(
 	                                'initial load failed: ' + describeError(error),
 	                                true
 	                            );
-	                        }
-	                        setInterval(updateLatestReading, 30000);
-	                        setInterval(refreshDueLogCaches, logCacheRefreshPollMilliseconds);
-	                        setInterval(function() {
-	                            loadTimeOfDayTemperature(false);
-	                        }, 60000);
-                    });
+		                        }
+		                        setInterval(updateLatestReading, 30000);
+		                        setInterval(refreshDueLogCaches, logCacheRefreshPollMilliseconds);
+	                    });
 
                     window.addEventListener('resize', function() {
                         logGraphs.forEach(function(graphConfig) {
@@ -1910,13 +2135,14 @@ void WebServerManager::handleHomePage()
     html += defaultTimeOfDay;
     html += R"rawliteral(">
                         </label>
-                        <label for="time-of-day-weeks">
-                            Timeframe (Weeks)
-                            <input id="time-of-day-weeks" class="time-of-day-input" type="number" min="1" max="156" step="1" value="1">
-                        </label>
-	                    </div>
-	                    <canvas id="time-of-day-temperature-chart" class="graph-canvas"></canvas>
-	                    <p id="time-of-day-temperature-message" class="graph-message"></p>
+	                        <label for="time-of-day-weeks">
+	                            Timeframe (Weeks)
+		                            <input id="time-of-day-weeks" class="time-of-day-input" type="number" min="1" max="156" step="1" placeholder="1-156" required>
+	                        </label>
+	                        <button id="time-of-day-load-button" class="time-of-day-load-button" type="button">Load</button>
+		                    </div>
+		                    <canvas id="time-of-day-temperature-chart" class="graph-canvas" style="display: none;"></canvas>
+		                    <p id="time-of-day-temperature-message" class="graph-message" style="display: none;"></p>
                 </section>
                 </div>
 
@@ -2013,6 +2239,19 @@ void WebServerManager::handleReadingLogApi()
         200,
         "application/json",
         dataLogger.buildReadingLogJson(static_cast<unsigned int>(rangeHours))
+    );
+}
+
+void WebServerManager::handleReadingLogRangesApi()
+{
+    server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+    server.sendHeader("Pragma", "no-cache");
+    server.sendHeader("Expires", "0");
+
+    server.send(
+        200,
+        "application/json",
+        dataLogger.buildReadingLogRangesJson()
     );
 }
 

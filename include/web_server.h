@@ -42,6 +42,7 @@ private:
     void handleWifiSave();
     void handleLatestReadingApi();
     void handleReadingLogApi();
+    void handleReadingLogRangesApi();
     void handleTimeOfDayTemperatureApi();
     void appendTimezoneSelect(String& html);
     String buildLatestReadingJson();
